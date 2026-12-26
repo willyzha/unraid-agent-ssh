@@ -35,6 +35,7 @@ type Entry struct {
 	Action     string `json:"action,omitempty"`
 	Decision   string `json:"decision"`
 	Reason     string `json:"reason,omitempty"`
+	LeaseScope string `json:"lease_scope,omitempty"`
 	ExitCode   int    `json:"exit_code"`
 	DurationMS int64  `json:"duration_ms"`
 }

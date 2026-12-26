@@ -15,11 +15,19 @@ Unraid's built-in SSH is `root`-only and its root filesystem lives in RAM (wiped
   - **Read-only host diagnostics:** `array-status` (filtered `var.ini`/`disks.ini` health fields—never leaks registration keys or passwords), `uptime`, `uname`, `df`, `free`, `lsblk`, `zpool status|list`, `zfs list`, `smartctl` (validated block devices only), and `syslog` (clamped line count).
   - **Scoped Docker control:** `docker ps` (filtered in Go to allowlisted containers only), `docker logs`, `docker inspect` (returns a fixed list of status, port and mount fields; environment, arguments, labels and health checks are left out because they can hold secrets/API keys), and `docker restart` strictly restricted to an explicit per-identity container allowlist.
   - **Built-in self-discovery:** `capabilities [--json]` / `help` tells an AI agent exactly what it is allowed to run.
+  - **Scoped files & timed RAM-only write leases (opt-in):** Identities stay **READ-ONLY** by default (and reset to read-only on every reboot because leases live only under `/run/unraid-agent-ssh/leases`). Admins can define allowlisted `read_paths` (`cat`/`head`/`tail`) and named `write_scopes` (exact paths, directory prefixes, optional lease-gated `docker restart` containers, syntax validation for `.sh`/`.py`/`.json`, timestamped backups, 256 KiB default cap). Grant or revoke leases from the WebGUI or CLI:
+    ```bash
+    unraid-agent-ssh lease grant --user agent-ops --minutes 15 --scopes scripts --reason "update hook"
+    unraid-agent-ssh lease status
+    unraid-agent-ssh lease revoke --user agent-ops
+    ```
+    Gatekeeper binaries, plugin configs, `/boot/config/go`, `authorized_keys`, `/etc/sudoers*`, and secret filename patterns (`*.key`, `*.pem`, `*.env`, `*secret*`, `*password*`, `*token*`, `rclone.conf`, etc.) are permanently blocked regardless of configuration or lease state.
 
 ## Repository Layout
 
-- `cmd/unraid-agent-ssh/` — CLI entrypoint (`dispatch`, `run`, `apply`, `start|stop|restart|status`, `config`, `audit`, `uninstall`)
-- `internal/config/` — JSON schema, OpenSSH key/username/container validation, atomic flash store
+- `cmd/unraid-agent-ssh/` — CLI entrypoint (`dispatch`, `run`, `apply`, `start|stop|restart|status`, `config`, `lease`, `audit`, `uninstall`)
+- `internal/config/` — JSON schema, OpenSSH key/username/container/path validation, atomic flash store
+- `internal/lease/` — RAM-only timed write lease manager (`0600`, root-owned, symlink-rejecting)
 - `internal/policy/` — Strict tokenizer and capability/flag/argument allowlist engine
 - `internal/runner/` — Safe `exec.Command` execution, filtered Unraid `array-status`, Go-filtered `docker ps`
 - `internal/audit/` — Root-owned JSONL audit logger and tail reader

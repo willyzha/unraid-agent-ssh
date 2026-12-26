@@ -14,8 +14,11 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
 .assh-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .assh-badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-weight: 600; font-size: 12px; }
 .assh-badge-ok { background: #1e7e34; color: #fff; }
+.assh-badge-warn { background: #b45309; color: #fff; }
 .assh-badge-stop { background: #6c757d; color: #fff; }
 .assh-badge-deny { background: #c0392b; color: #fff; }
+.assh-scope-box { border: 1px solid rgba(128,128,128,0.28); border-radius: 6px; padding: 12px; margin-top: 10px; }
+.assh-note { font-size: 12px; opacity: 0.82; margin: 4px 0 0; }
 .assh-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
 .assh-field label { display: block; font-weight: 600; margin-bottom: 4px; }
 .assh-field input[type="text"], .assh-field input[type="number"], .assh-field select, .assh-field textarea { width: 100%; box-sizing: border-box; }
@@ -80,6 +83,14 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
         <input type="number" id="set-timeout" min="5" max="300" value="30">
       </div>
       <div class="assh-field">
+        <label for="set-default-lease">Default Write Lease (minutes)</label>
+        <input type="number" id="set-default-lease" min="1" max="1440" value="30">
+      </div>
+      <div class="assh-field">
+        <label for="set-max-lease">Max Write Lease (minutes)</label>
+        <input type="number" id="set-max-lease" min="1" max="1440" value="240">
+      </div>
+      <div class="assh-field">
         <label><input type="checkbox" id="set-syslog"> Mirror audit entries to Unraid syslog</label>
       </div>
     </div>
@@ -100,15 +111,51 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
           <tr>
             <th>Username</th>
             <th>Status</th>
+            <th>Write Lease</th>
             <th>Capabilities</th>
             <th>SSH Test Command</th>
             <th>Actions</th>
           </tr>
         </thead>
         <tbody id="assh-identities-body">
-          <tr><td colspan="5">Loading...</td></tr>
+          <tr><td colspan="6">Loading...</td></tr>
         </tbody>
       </table>
+    </div>
+    <div style="margin-top:10px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">
+      <span class="assh-note">All write leases are stored exclusively in RAM (<code>/run/unraid-agent-ssh/leases</code>) and automatically reset to <strong>READ-ONLY</strong> on expiry or reboot.</span>
+      <button type="button" onclick="asshRevokeAllLeases()">Revoke All Active Leases</button>
+    </div>
+  </div>
+
+  <!-- Grant Lease Panel -->
+  <div class="assh-card" id="assh-lease-panel" style="display:none;">
+    <div class="assh-header">
+      <h3 id="assh-lease-title" style="margin:0;">Grant Timed Write Lease</h3>
+      <button type="button" onclick="asshCloseLeasePanel()">Cancel</button>
+    </div>
+    <div class="assh-grid">
+      <div class="assh-field">
+        <label for="lease-minutes">Duration (minutes)</label>
+        <input type="number" id="lease-minutes" min="1" max="1440" value="30">
+        <div class="assh-actions" style="margin-top:6px;">
+          <button type="button" onclick="document.getElementById('lease-minutes').value=15">15m</button>
+          <button type="button" onclick="document.getElementById('lease-minutes').value=30">30m</button>
+          <button type="button" onclick="document.getElementById('lease-minutes').value=60">60m</button>
+          <button type="button" onclick="document.getElementById('lease-minutes').value=120">120m</button>
+        </div>
+      </div>
+      <div class="assh-field">
+        <label for="lease-reason">Reason (optional, audit logged)</label>
+        <input type="text" id="lease-reason" maxlength="200" placeholder="Update sleep script">
+      </div>
+    </div>
+    <div style="margin-top:12px;">
+      <strong>Scopes to Unlock</strong>
+      <div id="lease-scopes-list" class="assh-checks"></div>
+    </div>
+    <div style="margin-top:14px;">
+      <button type="button" onclick="asshSubmitLeaseGrant()">Grant Temporary Write Access</button>
     </div>
   </div>
 
@@ -170,6 +217,33 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
       </div>
     </div>
 
+    <div style="margin-top:14px;">
+      <strong>Scoped Files &amp; Timed Write Leases</strong>
+      <div class="assh-checks">
+        <label><input type="checkbox" id="cap-files-enabled"> Enable Scoped File Access</label>
+      </div>
+      <p class="assh-note">
+        Read paths allow <code>cat</code>/<code>head</code>/<code>tail</code> (secret filenames are always blocked). Write scopes remain inactive (<strong>READ-ONLY</strong>) until an admin grants a timed RAM lease. Gatekeeper binaries, plugin config, <code>/boot/config/go</code>, <code>authorized_keys</code>, and <code>/etc/sudoers*</code> are permanently non-writable.
+      </p>
+      <div class="assh-grid" style="margin-top:8px;">
+        <div class="assh-field">
+          <label for="cap-files-read">Read-Only Allowed Paths (one per line; trailing <code>/</code> for directory prefix)</label>
+          <textarea id="cap-files-read" rows="3" class="assh-mono" placeholder="/var/log/&#10;/boot/config/custom/"></textarea>
+        </div>
+        <div class="assh-field">
+          <label for="cap-files-max-kb">Max Write Payload (KiB, 1-1024)</label>
+          <input type="number" id="cap-files-max-kb" min="1" max="1024" value="256">
+        </div>
+      </div>
+      <div style="margin-top:10px;">
+        <div class="assh-header" style="margin-bottom:6px;">
+          <strong>Named Write Scopes</strong>
+          <button type="button" onclick="asshAddScopeRow()">+ Add Write Scope</button>
+        </div>
+        <div id="assh-scopes-editor"></div>
+      </div>
+    </div>
+
     <div class="assh-field" style="margin-top:14px;">
       <label for="id-pubkeys">SSH Public Keys (one per line: ssh-ed25519 / ecdsa-* / ssh-rsa)</label>
       <textarea id="id-pubkeys" rows="4" class="assh-mono" placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... agent@host"></textarea>
@@ -212,8 +286,10 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
   const CSRF_TOKEN = <?php echo json_encode($csrfToken); ?>;
   const SERVER_HOST = <?php echo json_encode($serverHost); ?>;
 
-  let currentState = { settings: {}, identities: [], status: {} };
+  let currentState = { settings: {}, identities: [], status: {}, leases: [] };
   let editingUsername = null;
+  let grantingUsername = null;
+  let scopeCounter = 0;
 
   function esc(str) {
     return String(str ?? '')
@@ -282,7 +358,22 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     document.getElementById('set-listen').value = s.listen_address || '0.0.0.0';
     document.getElementById('set-maxlines').value = s.max_log_lines || 500;
     document.getElementById('set-timeout').value = s.command_timeout_sec || 30;
+    document.getElementById('set-default-lease').value = s.default_lease_minutes || 30;
+    document.getElementById('set-max-lease').value = s.max_lease_minutes || 240;
     document.getElementById('set-syslog').checked = !!s.syslog_audit;
+  }
+
+  function findActiveLease(username) {
+    const leases = currentState.leases || [];
+    const nowMs = Date.now();
+    return leases.find(l => l.username === username && Date.parse(l.expires_at) > nowMs) || null;
+  }
+
+  function formatRemaining(expiresAt) {
+    const secs = Math.max(0, Math.floor((Date.parse(expiresAt) - Date.now()) / 1000));
+    const mins = Math.floor(secs / 60);
+    const rem = secs % 60;
+    return mins > 0 ? (mins + 'm ' + rem + 's') : (rem + 's');
   }
 
   function summarizeCaps(id) {
@@ -298,6 +389,12 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
       const cnt = (dk.allowed_containers || []).length;
       parts.push('Docker [' + acts + '] (' + cnt + ' containers)');
     }
+    const fc = (id.capabilities && id.capabilities.files) || {};
+    if (fc.enabled) {
+      const rc = (fc.read_paths || []).length;
+      const sc = (fc.write_scopes || []).map(s => s.name);
+      parts.push('Files (' + rc + ' read' + (sc.length ? ', scopes: ' + sc.join('/') : '') + ')');
+    }
     return parts.length ? parts.join(' + ') : 'None (capabilities only)';
   }
 
@@ -306,20 +403,33 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     const list = currentState.identities || [];
     const port = (currentState.settings && currentState.settings.port) || 2222;
     if (list.length === 0) {
-      tbody.innerHTML = '<tr><td colspan="5">No agent identities configured yet. Click "+ Add Identity" to create one.</td></tr>';
+      tbody.innerHTML = '<tr><td colspan="6">No agent identities configured yet. Click "+ Add Identity" to create one.</td></tr>';
       return;
     }
     tbody.innerHTML = list.map(id => {
       const statusBadge = id.enabled
         ? '<span class="assh-badge assh-badge-ok">Enabled</span>'
         : '<span class="assh-badge assh-badge-stop">Disabled</span>';
+      const hasScopes = id.capabilities && id.capabilities.files && id.capabilities.files.enabled && (id.capabilities.files.write_scopes || []).length > 0;
+      const lease = findActiveLease(id.username);
+      let leaseCell = '<span class="assh-badge assh-badge-stop">READ-ONLY</span>';
+      let leaseBtn = '';
+      if (lease) {
+        leaseCell = '<span class="assh-badge assh-badge-warn">TEMP-WRITE (' + esc(formatRemaining(lease.expires_at)) + ')</span>' +
+          '<div class="assh-note assh-mono">' + esc((lease.scopes || []).join(', ')) + '</div>';
+        leaseBtn = '<button type="button" data-action="revoke-lease" data-username="' + esc(id.username) + '">Revoke</button>';
+      } else if (hasScopes) {
+        leaseBtn = '<button type="button" data-action="grant-lease" data-username="' + esc(id.username) + '">Grant Lease</button>';
+      }
       const sshCmd = 'ssh -p ' + port + ' -i ~/.ssh/<key> -o IdentitiesOnly=yes ' + id.username + '@' + SERVER_HOST + ' capabilities';
       return '<tr>' +
         '<td><strong>' + esc(id.username) + '</strong><div style="font-size:12px;opacity:0.8;">' + esc(id.description || '') + '</div></td>' +
         '<td>' + statusBadge + '</td>' +
+        '<td>' + leaseCell + '</td>' +
         '<td>' + esc(summarizeCaps(id)) + '</td>' +
         '<td class="assh-cmd">' + esc(sshCmd) + '</td>' +
         '<td><div class="assh-actions">' +
+          leaseBtn +
           '<button type="button" data-action="edit" data-username="' + esc(id.username) + '">Edit</button>' +
           '<button type="button" data-action="toggle" data-username="' + esc(id.username) + '" data-enabled="' + (!id.enabled ? '1' : '0') + '">' + (id.enabled ? 'Disable' : 'Enable') + '</button>' +
           '<button type="button" data-action="delete" data-username="' + esc(id.username) + '">Delete</button>' +
@@ -342,6 +452,10 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     if (!username) return;
     if (action === 'edit') {
       asshEditIdentity(username);
+    } else if (action === 'grant-lease') {
+      asshOpenLeasePanel(username);
+    } else if (action === 'revoke-lease') {
+      asshRevokeLease(username);
     } else if (action === 'toggle') {
       asshToggleIdentity(username, btn.dataset.enabled === '1');
     } else if (action === 'delete') {
@@ -406,6 +520,8 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
         listen_address: document.getElementById('set-listen').value.trim(),
         max_log_lines: parseInt(document.getElementById('set-maxlines').value, 10),
         command_timeout_sec: parseInt(document.getElementById('set-timeout').value, 10),
+        default_lease_minutes: parseInt(document.getElementById('set-default-lease').value, 10),
+        max_lease_minutes: parseInt(document.getElementById('set-max-lease').value, 10),
         syslog_audit: document.getElementById('set-syslog').checked
       };
       const data = await apiPost({ action: 'save_settings', settings: payload });
@@ -446,6 +562,120 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     document.getElementById('cap-docker-restart').checked = dockerOn;
   };
 
+  function makeScopeRow(sc) {
+    const idx = scopeCounter++;
+    const div = document.createElement('div');
+    div.className = 'assh-scope-box';
+    div.dataset.scopeRow = String(idx);
+    div.innerHTML =
+      '<div class="assh-grid">' +
+        '<div class="assh-field"><label>Scope Name (a-z, 0-9, -, _)</label><input type="text" class="sc-name assh-mono" value="' + esc(sc.name || '') + '" placeholder="scripts"></div>' +
+        '<div class="assh-field"><label>Description</label><input type="text" class="sc-desc" value="' + esc(sc.description || '') + '" placeholder="Edit custom automation scripts"></div>' +
+      '</div>' +
+      '<div class="assh-grid" style="margin-top:8px;">' +
+        '<div class="assh-field"><label>Allowed Exact File Paths (one per line)</label><textarea rows="2" class="sc-paths assh-mono" placeholder="/boot/config/custom/my-script.sh">' + esc((sc.allowed_paths || []).join('\n')) + '</textarea></div>' +
+        '<div class="assh-field"><label>Allowed Directory Prefixes (one per line, trailing /)</label><textarea rows="2" class="sc-prefixes assh-mono" placeholder="/boot/config/custom/">' + esc((sc.allowed_prefixes || []).join('\n')) + '</textarea></div>' +
+        '<div class="assh-field"><label>Lease-Gated Docker Restart (one per line or comma)</label><textarea rows="2" class="sc-docker assh-mono" placeholder="my-app">' + esc((sc.docker_restart || []).join('\n')) + '</textarea></div>' +
+      '</div>' +
+      '<div style="margin-top:8px; display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:8px;">' +
+        '<div class="assh-checks" style="margin-top:0;">' +
+          '<label><input type="checkbox" class="sc-validate" ' + (sc.validate_syntax !== false ? 'checked' : '') + '> Validate syntax (.sh/.py/.json)</label>' +
+          '<label><input type="checkbox" class="sc-backup" ' + (sc.backup !== false ? 'checked' : '') + '> Timestamped backup before overwrite</label>' +
+        '</div>' +
+        '<button type="button" onclick="this.closest(\'[data-scope-row]\').remove()">Remove Scope</button>' +
+      '</div>';
+    return div;
+  }
+
+  window.asshAddScopeRow = function(sc) {
+    document.getElementById('assh-scopes-editor').appendChild(makeScopeRow(sc || { validate_syntax: true, backup: true }));
+  };
+
+  function readScopeRows() {
+    const out = [];
+    document.querySelectorAll('#assh-scopes-editor [data-scope-row]').forEach(row => {
+      const name = row.querySelector('.sc-name').value.trim();
+      if (!name) return;
+      const splitLines = sel => row.querySelector(sel).value.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      const dockerNames = row.querySelector('.sc-docker').value.split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+      out.push({
+        name,
+        description: row.querySelector('.sc-desc').value.trim(),
+        allowed_paths: splitLines('.sc-paths'),
+        allowed_prefixes: splitLines('.sc-prefixes'),
+        docker_restart: dockerNames,
+        validate_syntax: row.querySelector('.sc-validate').checked,
+        backup: row.querySelector('.sc-backup').checked
+      });
+    });
+    return out;
+  }
+
+  window.asshOpenLeasePanel = function(username) {
+    const id = (currentState.identities || []).find(x => x.username === username);
+    if (!id) return;
+    grantingUsername = username;
+    document.getElementById('assh-lease-title').textContent = 'Grant Timed Write Lease: ' + username;
+    document.getElementById('lease-minutes').value = (currentState.settings && currentState.settings.default_lease_minutes) || 30;
+    document.getElementById('lease-reason').value = '';
+    const scopes = (id.capabilities && id.capabilities.files && id.capabilities.files.write_scopes) || [];
+    const listEl = document.getElementById('lease-scopes-list');
+    listEl.innerHTML = scopes.map(sc =>
+      '<label><input type="checkbox" class="grant-scope-cb" value="' + esc(sc.name) + '"> <strong>' + esc(sc.name) + '</strong>' +
+      (sc.description ? ' — ' + esc(sc.description) : '') + '</label>'
+    ).join('');
+    document.getElementById('assh-lease-panel').style.display = 'block';
+  };
+
+  window.asshCloseLeasePanel = function() {
+    grantingUsername = null;
+    document.getElementById('assh-lease-panel').style.display = 'none';
+  };
+
+  window.asshSubmitLeaseGrant = async function() {
+    if (!grantingUsername) return;
+    const scopes = [];
+    document.querySelectorAll('#lease-scopes-list .grant-scope-cb:checked').forEach(cb => scopes.push(cb.value));
+    if (scopes.length === 0) {
+      showBanner('Select at least one write scope to grant.', true);
+      return;
+    }
+    const minutes = parseInt(document.getElementById('lease-minutes').value, 10);
+    const reason = document.getElementById('lease-reason').value.trim();
+    try {
+      await apiPost({ action: 'grant_lease', username: grantingUsername, minutes, scopes, reason });
+      const u = grantingUsername;
+      asshCloseLeasePanel();
+      showBanner('Granted TEMP-WRITE lease to "' + u + '" for ' + minutes + 'm.', false);
+      await loadAll();
+      asshLoadAudit();
+    } catch (e) {
+      showBanner('Error granting lease: ' + e.message, true);
+    }
+  };
+
+  window.asshRevokeLease = async function(username) {
+    try {
+      await apiPost({ action: 'revoke_lease', username });
+      showBanner('Revoked write lease for "' + username + '" (now READ-ONLY).', false);
+      await loadAll();
+      asshLoadAudit();
+    } catch (e) {
+      showBanner('Error revoking lease: ' + e.message, true);
+    }
+  };
+
+  window.asshRevokeAllLeases = async function() {
+    try {
+      await apiPost({ action: 'revoke_lease', all: true });
+      showBanner('All active write leases revoked (all identities READ-ONLY).', false);
+      await loadAll();
+      asshLoadAudit();
+    } catch (e) {
+      showBanner('Error revoking leases: ' + e.message, true);
+    }
+  };
+
   window.asshNewIdentity = function() {
     editingUsername = null;
     document.getElementById('assh-editor-title').textContent = 'Add Identity';
@@ -456,6 +686,10 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     document.getElementById('id-preset').value = 'readonly-diagnostics';
     document.getElementById('id-enabled').checked = true;
     document.getElementById('cap-docker-containers').value = '';
+    document.getElementById('cap-files-enabled').checked = false;
+    document.getElementById('cap-files-read').value = '';
+    document.getElementById('cap-files-max-kb').value = 256;
+    document.getElementById('assh-scopes-editor').innerHTML = '';
     document.getElementById('id-pubkeys').value = '';
     asshApplyPresetUI();
     document.getElementById('assh-editor').style.display = 'block';
@@ -490,6 +724,15 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     document.getElementById('cap-docker-inspect').checked = acts.includes('inspect');
     document.getElementById('cap-docker-restart').checked = acts.includes('restart');
     document.getElementById('cap-docker-containers').value = (dk.allowed_containers || []).join('\n');
+
+    const fc = (id.capabilities && id.capabilities.files) || {};
+    document.getElementById('cap-files-enabled').checked = !!fc.enabled;
+    document.getElementById('cap-files-read').value = (fc.read_paths || []).join('\n');
+    document.getElementById('cap-files-max-kb').value = Math.max(1, Math.round((fc.max_write_bytes || 262144) / 1024));
+    const scopesEl = document.getElementById('assh-scopes-editor');
+    scopesEl.innerHTML = '';
+    (fc.write_scopes || []).forEach(sc => scopesEl.appendChild(makeScopeRow(sc)));
+
     document.getElementById('id-pubkeys').value = (id.public_keys || []).join('\n');
 
     document.getElementById('assh-editor').style.display = 'block';
@@ -532,6 +775,12 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
             enabled: document.getElementById('cap-docker-enabled').checked,
             allowed_containers: containers,
             actions: dockerActions
+          },
+          files: {
+            enabled: document.getElementById('cap-files-enabled').checked,
+            read_paths: document.getElementById('cap-files-read').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+            write_scopes: readScopeRows(),
+            max_write_bytes: (parseInt(document.getElementById('cap-files-max-kb').value, 10) || 256) * 1024
           }
         }
       };
@@ -570,5 +819,6 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
 
   loadAll();
   asshLoadAudit();
+  setInterval(renderIdentities, 10000);
 })();
 </script>

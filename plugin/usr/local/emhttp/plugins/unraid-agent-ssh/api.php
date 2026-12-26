@@ -155,6 +155,14 @@ if ($method === 'GET') {
             $data = json_decode($res['stdout'], true);
             json_response(200, ['ok' => true, 'data' => is_array($data) ? $data : []]);
 
+        case 'leases':
+            $res = run_binary([AGENT_SSH_BIN, 'lease', 'status', '--json']);
+            if ($res['code'] !== 0) {
+                json_response(500, ['ok' => false, 'error' => $res['stderr'] ?: 'Failed to load leases']);
+            }
+            $data = json_decode($res['stdout'], true);
+            json_response(200, ['ok' => true, 'data' => is_array($data) ? $data : []]);
+
         case 'list_containers':
             $dockerBin = '/usr/bin/docker';
             if (!is_executable($dockerBin)) {
@@ -236,6 +244,63 @@ switch ($action) {
         $res = run_binary([AGENT_SSH_BIN, 'config', 'toggle-identity', '--user', $username, '--enabled', $enabled]);
         if ($res['code'] !== 0) {
             json_response(400, ['ok' => false, 'error' => $res['stderr'] ?: 'Failed to toggle identity']);
+        }
+        json_response(200, ['ok' => true, 'data' => json_decode($res['stdout'], true)]);
+
+    case 'grant_lease':
+        $username = (string)($body['username'] ?? '');
+        if (!preg_match('/^agent-[a-z0-9_-]{1,20}$/', $username)) {
+            json_response(400, ['ok' => false, 'error' => 'Invalid username']);
+        }
+        $minutes = (int)($body['minutes'] ?? 0);
+        if ($minutes < 1 || $minutes > 1440) {
+            json_response(400, ['ok' => false, 'error' => 'Invalid lease duration (1-1440 minutes)']);
+        }
+        $argv = [AGENT_SSH_BIN, 'lease', 'grant', '--user', $username, '--minutes', (string)$minutes, '--granted-by', 'webui', '--json'];
+        $grantAll = !empty($body['all']);
+        if ($grantAll) {
+            $argv[] = '--all';
+        } else {
+            $scopes = $body['scopes'] ?? [];
+            if (!is_array($scopes) || count($scopes) === 0) {
+                json_response(400, ['ok' => false, 'error' => 'Select at least one write scope']);
+            }
+            $cleanScopes = [];
+            foreach ($scopes as $sc) {
+                $scName = trim((string)$sc);
+                if (!preg_match('/^[a-z0-9][a-z0-9_-]{0,31}$/', $scName)) {
+                    json_response(400, ['ok' => false, 'error' => 'Invalid scope name']);
+                }
+                $cleanScopes[] = $scName;
+            }
+            $argv[] = '--scopes';
+            $argv[] = implode(',', $cleanScopes);
+        }
+        $reason = trim((string)($body['reason'] ?? ''));
+        if ($reason !== '') {
+            $argv[] = '--reason';
+            $argv[] = substr($reason, 0, 200);
+        }
+        $res = run_binary($argv);
+        if ($res['code'] !== 0) {
+            json_response(400, ['ok' => false, 'error' => $res['stderr'] ?: 'Failed to grant lease']);
+        }
+        json_response(200, ['ok' => true, 'data' => json_decode($res['stdout'], true)]);
+
+    case 'revoke_lease':
+        $all = !empty($body['all']);
+        if ($all) {
+            $argv = [AGENT_SSH_BIN, 'lease', 'revoke', '--all', '--json'];
+        } else {
+            $username = (string)($body['username'] ?? '');
+            if (!preg_match('/^agent-[a-z0-9_-]{1,20}$/', $username)) {
+                json_response(400, ['ok' => false, 'error' => 'Invalid username']);
+            }
+            $argv = [AGENT_SSH_BIN, 'lease', 'revoke', '--user', $username, '--json'];
+        }
+        $res = run_binary($argv);
+        if ($res['code'] !== 0) {
+            json_response(400, ['ok' => false, 'error' => $res['stderr'] ?: 'Failed to revoke lease']);
         }
         json_response(200, ['ok' => true, 'data' => json_decode($res['stdout'], true)]);
 

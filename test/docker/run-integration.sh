@@ -227,6 +227,83 @@ fi
 kill -0 "$NATIVE_PID"
 ssh $SSH_OPTS -i "$KEY_DIR/diag_key" agent-diag@127.0.0.1 "uptime" >/dev/null
 
+echo "=== Test 6b: Timed RAM-only write leases ==="
+mkdir -p /opt/custom-demo
+printf '#!/bin/bash\necho original\n' > /opt/custom-demo/hook.sh
+chmod 0755 /opt/custom-demo/hook.sh
+printf 'SUPER-SECRET\n' > /opt/custom-demo/api.key
+chmod 0600 /opt/custom-demo/api.key
+
+ssh-keygen -q -t ed25519 -N "" -f "$KEY_DIR/ops_key"
+OPS_PUB="$(cat "$KEY_DIR/ops_key.pub")"
+/usr/local/sbin/unraid-agent-ssh config upsert-identity <<EOF >/dev/null
+{
+  "username": "agent-ops",
+  "enabled": true,
+  "preset": "custom",
+  "public_keys": ["$OPS_PUB"],
+  "capabilities": {
+    "diagnostics": {"enabled": false},
+    "docker": {"enabled": false, "allowed_containers": [], "actions": []},
+    "files": {
+      "enabled": true,
+      "read_paths": ["/opt/custom-demo/"],
+      "write_scopes": [
+        {
+          "name": "scripts",
+          "description": "Edit demo hooks",
+          "allowed_paths": ["/opt/custom-demo/hook.sh"],
+          "docker_restart": ["plex"],
+          "validate_syntax": true,
+          "backup": true
+        }
+      ],
+      "max_write_bytes": 65536
+    }
+  }
+}
+EOF
+
+# Default READ-ONLY: lease-status reports READ-ONLY, cat works on non-secret, blocked on secret & write-file.
+ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "lease-status" | grep -q "READ-ONLY"
+ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "cat /opt/custom-demo/hook.sh" | grep -q "echo original"
+if ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "cat /opt/custom-demo/api.key" >/dev/null 2>&1; then
+  echo "FAIL: secret file read should be denied!" >&2
+  exit 1
+fi
+if printf '#!/bin/bash\necho hacked\n' | ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "write-file /opt/custom-demo/hook.sh" >/dev/null 2>&1; then
+  echo "FAIL: write-file should be denied without an active lease!" >&2
+  exit 1
+fi
+if ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "docker restart plex" >/dev/null 2>&1; then
+  echo "FAIL: lease-gated docker restart should be denied without an active lease!" >&2
+  exit 1
+fi
+
+# Grant timed lease and verify allowed write + backup + lease-gated restart work, while protected paths stay blocked.
+/usr/local/sbin/unraid-agent-ssh lease grant --user agent-ops --minutes 5 --scopes scripts --reason "integration test" >/dev/null
+ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "lease-status" | grep -q "TEMP-WRITE"
+WRITE_OUT="$(printf '#!/bin/bash\necho updated\n' | ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "write-file /opt/custom-demo/hook.sh")"
+echo "$WRITE_OUT" | grep -q "BACKUP:"
+echo "$WRITE_OUT" | grep -q "WROTE:"
+grep -q "echo updated" /opt/custom-demo/hook.sh
+ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "docker restart plex" | grep -q "restarted plex"
+if printf '#!/bin/bash\nif then\n' | ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "write-file /opt/custom-demo/hook.sh" >/dev/null 2>&1; then
+  echo "FAIL: invalid bash syntax should be rejected by write-file!" >&2
+  exit 1
+fi
+if printf 'pwned\n' | ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "write-file /boot/config/go" >/dev/null 2>&1; then
+  echo "FAIL: never-writable path should be denied even with active lease!" >&2
+  exit 1
+fi
+
+# Revoke lease and verify immediate return to READ-ONLY.
+/usr/local/sbin/unraid-agent-ssh lease revoke --user agent-ops >/dev/null
+if printf '#!/bin/bash\necho again\n' | ssh $SSH_OPTS -i "$KEY_DIR/ops_key" agent-ops@127.0.0.1 "write-file /opt/custom-demo/hook.sh" >/dev/null 2>&1; then
+  echo "FAIL: write-file should be denied immediately after lease revoke!" >&2
+  exit 1
+fi
+
 echo "=== Test 7: Clean uninstall ==="
 /usr/local/sbin/unraid-agent-ssh uninstall
 if id agent-diag >/dev/null 2>&1; then

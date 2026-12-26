@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -27,6 +28,7 @@ const safePath = "/usr/sbin:/usr/bin:/sbin:/bin:/usr/local/sbin:/usr/local/bin"
 type Runner struct {
 	Paths    config.Paths
 	Settings config.Settings
+	Stdin    io.Reader
 	Stdout   io.Writer
 	Stderr   io.Writer
 }
@@ -41,7 +43,13 @@ func (r *Runner) Execute(id config.Identity, plan *policy.Plan) (int, error) {
 
 	switch plan.Kind {
 	case policy.KindCapabilities:
-		if err := r.writeCapabilities(id, plan.JSONOutput); err != nil {
+		if err := r.writeCapabilities(id, plan); err != nil {
+			return 1, err
+		}
+		return 0, nil
+
+	case policy.KindLeaseStatus:
+		if err := r.writeLeaseStatus(id, plan); err != nil {
 			return 1, err
 		}
 		return 0, nil
@@ -58,6 +66,18 @@ func (r *Runner) Execute(id config.Identity, plan *policy.Plan) (int, error) {
 
 	case policy.KindSyslog:
 		if err := tailFile(r.Paths.SyslogFile, plan.Lines, r.Stdout); err != nil {
+			return 1, err
+		}
+		return 0, nil
+
+	case policy.KindReadFile:
+		if err := r.runReadFile(id, plan); err != nil {
+			return 1, err
+		}
+		return 0, nil
+
+	case policy.KindWriteFile:
+		if err := r.runWriteFile(ctx, plan); err != nil {
 			return 1, err
 		}
 		return 0, nil
@@ -299,11 +319,265 @@ func (r *Runner) runDockerPS(ctx context.Context, id config.Identity, plan *poli
 	return 0, nil
 }
 
-func (r *Runner) writeCapabilities(id config.Identity, asJSON bool) error {
+func (r *Runner) writeLeaseStatus(id config.Identity, plan *policy.Plan) error {
+	now := time.Now().UTC()
+	l := plan.ActiveLease
+	if plan.JSONOutput {
+		payload := map[string]any{
+			"username": id.Username,
+			"mode":     "READ-ONLY",
+		}
+		if l != nil {
+			payload["mode"] = "TEMP-WRITE"
+			payload["scopes"] = l.Scopes
+			payload["granted_at"] = l.GrantedAt.Format(time.RFC3339)
+			payload["expires_at"] = l.ExpiresAt.Format(time.RFC3339)
+			payload["remaining_seconds"] = l.RemainingSeconds(now)
+			payload["granted_by"] = l.GrantedBy
+			if l.Reason != "" {
+				payload["reason"] = l.Reason
+			}
+		}
+		enc := json.NewEncoder(r.Stdout)
+		enc.SetIndent("", "  ")
+		return enc.Encode(payload)
+	}
+	if l == nil {
+		fmt.Fprintln(r.Stdout, "MODE: READ-ONLY (no active write lease)")
+		return nil
+	}
+	fmt.Fprintf(r.Stdout, "MODE: TEMP-WRITE (expires in %ds, at %s)\n", l.RemainingSeconds(now), l.ExpiresAt.Format(time.RFC3339))
+	fmt.Fprintf(r.Stdout, "SCOPES: %s\n", strings.Join(l.Scopes, ", "))
+	if l.Reason != "" {
+		fmt.Fprintf(r.Stdout, "REASON: %s\n", l.Reason)
+	}
+	return nil
+}
+
+func (r *Runner) runReadFile(id config.Identity, plan *policy.Plan) error {
+	const maxCatBytes int64 = 1024 * 1024
+
+	resolved, err := filepath.EvalSymlinks(plan.FilePath)
+	if err != nil {
+		return fmt.Errorf("resolve path %q: %w", plan.FilePath, err)
+	}
+	if config.IsSecretPath(resolved) {
+		return fmt.Errorf("resolved path %q matches secret denylist", resolved)
+	}
+	var exact, prefixes []string
+	for _, rule := range id.Capabilities.Files.ReadPaths {
+		if strings.HasSuffix(rule, "/") {
+			prefixes = append(prefixes, rule)
+		} else {
+			exact = append(exact, rule)
+		}
+	}
+	if !config.PathAllowedByRule(resolved, exact, prefixes) {
+		return fmt.Errorf("resolved path %q is outside read_paths allowlist", resolved)
+	}
+
+	st, err := os.Stat(resolved)
+	if err != nil {
+		return err
+	}
+	if !st.Mode().IsRegular() {
+		return fmt.Errorf("refusing to read non-regular file %q", resolved)
+	}
+
+	switch plan.FileMode {
+	case "tail":
+		return tailFile(resolved, plan.Lines, r.Stdout)
+	case "head":
+		return headFile(resolved, plan.Lines, r.Stdout)
+	case "cat":
+		f, err := os.Open(resolved)
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		_, err = io.Copy(r.Stdout, io.LimitReader(f, maxCatBytes))
+		return err
+	default:
+		return fmt.Errorf("unsupported file mode %q", plan.FileMode)
+	}
+}
+
+func headFile(path string, lines int, w io.Writer) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if lines <= 0 {
+		return nil
+	}
+	scanner := bufio.NewScanner(f)
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	count := 0
+	for scanner.Scan() && count < lines {
+		if _, err := w.Write(scanner.Bytes()); err != nil {
+			return err
+		}
+		if _, err := w.Write([]byte{'\n'}); err != nil {
+			return err
+		}
+		count++
+	}
+	return scanner.Err()
+}
+
+func (r *Runner) runWriteFile(ctx context.Context, plan *policy.Plan) error {
+	if plan.WriteScope == nil || plan.ActiveLease == nil {
+		return errors.New("write-file requires an active write lease and matched scope")
+	}
+	if config.IsNeverWritable(plan.FilePath) || config.IsSecretPath(plan.FilePath) {
+		return fmt.Errorf("target %q is blocked by security invariants", plan.FilePath)
+	}
+
+	parentDir := filepath.Dir(plan.FilePath)
+	resolvedParent, err := filepath.EvalSymlinks(parentDir)
+	if err != nil {
+		return fmt.Errorf("resolve parent directory %q: %w", parentDir, err)
+	}
+	resolvedTarget := filepath.Join(resolvedParent, filepath.Base(plan.FilePath))
+	if config.IsNeverWritable(resolvedTarget) || config.IsSecretPath(resolvedTarget) {
+		return fmt.Errorf("resolved target %q is blocked by security invariants", resolvedTarget)
+	}
+	if !config.PathAllowedByRule(resolvedTarget, plan.WriteScope.AllowedPaths, plan.WriteScope.AllowedPrefixes) {
+		return fmt.Errorf("resolved target %q escapes write scope %q", resolvedTarget, plan.WriteScope.Name)
+	}
+
+	var existingMode os.FileMode = 0o644
+	if strings.HasSuffix(resolvedTarget, ".sh") {
+		existingMode = 0o755
+	}
+	exists := false
+	if lst, err := os.Lstat(resolvedTarget); err == nil {
+		if lst.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("refusing to overwrite symlink %q", resolvedTarget)
+		}
+		if !lst.Mode().IsRegular() {
+			return fmt.Errorf("refusing to overwrite non-regular file %q", resolvedTarget)
+		}
+		exists = true
+		existingMode = lst.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+
+	maxBytes := plan.MaxWriteBytes
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultMaxWriteBytes
+	}
+	stdin := r.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	data, err := io.ReadAll(io.LimitReader(stdin, int64(maxBytes)+1))
+	if err != nil {
+		return fmt.Errorf("read stdin payload: %w", err)
+	}
+	if len(data) == 0 {
+		return errors.New("empty stdin payload refused")
+	}
+	if len(data) > maxBytes {
+		return fmt.Errorf("stdin payload exceeds max_write_bytes (%d bytes)", maxBytes)
+	}
+
+	ext := strings.ToLower(filepath.Ext(resolvedTarget))
+	tmp, err := os.CreateTemp(resolvedParent, ".agent-write-*"+ext)
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+
+	if plan.WriteScope.ValidateSyntax {
+		if err := validateSyntax(ctx, ext, tmpPath, data); err != nil {
+			return err
+		}
+	}
+
+	if exists && plan.WriteScope.Backup {
+		backupPath := fmt.Sprintf("%s.bak-%s", resolvedTarget, time.Now().Format("20060102-150405"))
+		orig, err := os.ReadFile(resolvedTarget)
+		if err != nil {
+			return fmt.Errorf("read existing file for backup: %w", err)
+		}
+		if err := os.WriteFile(backupPath, orig, existingMode); err != nil {
+			return fmt.Errorf("write backup %q: %w", backupPath, err)
+		}
+		fmt.Fprintf(r.Stdout, "BACKUP: %s\n", backupPath)
+	}
+
+	_ = os.Chmod(tmpPath, existingMode)
+	if err := os.Rename(tmpPath, resolvedTarget); err != nil {
+		return fmt.Errorf("atomic replace failed: %w", err)
+	}
+	cleanup = false
+	fmt.Fprintf(r.Stdout, "WROTE: %s (%d bytes)\n", resolvedTarget, len(data))
+	return nil
+}
+
+func validateSyntax(ctx context.Context, ext, filePath string, data []byte) error {
+	switch ext {
+	case ".sh":
+		bashBin, err := resolveSafeBinary("bash")
+		if err != nil {
+			return nil
+		}
+		cmd := exec.CommandContext(ctx, bashBin, "-n", filePath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("shell syntax validation failed: %s", strings.TrimSpace(string(out)))
+		}
+	case ".py":
+		pyBin, err := resolveSafeBinary("python3")
+		if err != nil {
+			return nil
+		}
+		cmd := exec.CommandContext(ctx, pyBin, "-m", "py_compile", filePath)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return fmt.Errorf("python syntax validation failed: %s", strings.TrimSpace(string(out)))
+		}
+	case ".json":
+		if !json.Valid(data) {
+			return errors.New("JSON syntax validation failed")
+		}
+	}
+	return nil
+}
+
+func (r *Runner) writeCapabilities(id config.Identity, plan *policy.Plan) error {
+	asJSON := plan.JSONOutput
+	now := time.Now().UTC()
+	var leaseSummary any
+	mode := "READ-ONLY"
+	if plan.ActiveLease != nil {
+		mode = "TEMP-WRITE"
+		leaseSummary = map[string]any{
+			"scopes":            plan.ActiveLease.Scopes,
+			"expires_at":        plan.ActiveLease.ExpiresAt.Format(time.RFC3339),
+			"remaining_seconds": plan.ActiveLease.RemainingSeconds(now),
+		}
+	}
 	if asJSON {
 		payload := map[string]any{
 			"username":     id.Username,
 			"preset":       id.Preset,
+			"mode":         mode,
+			"active_lease": leaseSummary,
 			"capabilities": id.Capabilities,
 			"limits": map[string]int{
 				"max_log_lines":       r.Settings.MaxLogLines,
@@ -315,9 +589,10 @@ func (r *Runner) writeCapabilities(id config.Identity, asJSON bool) error {
 		return enc.Encode(payload)
 	}
 
-	fmt.Fprintf(r.Stdout, "Identity: %s\n", id.Username)
+	fmt.Fprintf(r.Stdout, "Identity: %s (mode: %s)\n", id.Username, mode)
 	fmt.Fprintln(r.Stdout, "Allowed commands:")
 	fmt.Fprintln(r.Stdout, "  - capabilities [--json] | help")
+	fmt.Fprintln(r.Stdout, "  - lease-status [--json]")
 	d := id.Capabilities.Diagnostics
 	if d.Enabled {
 		if d.Array {
@@ -343,6 +618,19 @@ func (r *Runner) writeCapabilities(id config.Identity, asJSON bool) error {
 			fmt.Fprintln(r.Stdout, "  - allowed containers: (none)")
 		} else {
 			fmt.Fprintf(r.Stdout, "  - allowed containers: %s\n", strings.Join(dk.AllowedContainers, ", "))
+		}
+	}
+	fc := id.Capabilities.Files
+	if fc.Enabled {
+		if len(fc.ReadPaths) > 0 {
+			fmt.Fprintf(r.Stdout, "  - file read (cat/head/tail): %s\n", strings.Join(fc.ReadPaths, ", "))
+		}
+		if len(fc.WriteScopes) > 0 {
+			names := make([]string, 0, len(fc.WriteScopes))
+			for _, sc := range fc.WriteScopes {
+				names = append(names, sc.Name)
+			}
+			fmt.Fprintf(r.Stdout, "  - lease-gated write scopes: %s\n", strings.Join(names, ", "))
 		}
 	}
 	return nil

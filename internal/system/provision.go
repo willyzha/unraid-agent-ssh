@@ -86,6 +86,7 @@ func (p *Provisioner) Apply() (StatusInfo, error) {
 			_ = os.Remove(p.Paths.SSHDConfigFile())
 			_ = os.Remove(p.Paths.LegacySSHDConfigFile())
 			_ = os.Remove(p.Paths.DaemonBinary)
+			_ = os.RemoveAll(p.Paths.LeasesDir())
 			_ = p.clearAuthorizedKeys()
 			if !settings.Enabled {
 				p.removeManagedUsers()

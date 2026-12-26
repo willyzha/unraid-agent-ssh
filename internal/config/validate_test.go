@@ -136,3 +136,100 @@ func TestStoreUpsertToggleDelete(t *testing.T) {
 		t.Fatalf("DeleteIdentity failed: deleted=%v err=%v", deleted, err)
 	}
 }
+
+func TestValidateFilesAndSecurityInvariants(t *testing.T) {
+	// Never-writable paths.
+	for _, p := range []string{
+		"/boot/config/plugins/unraid-agent-ssh/identities.json",
+		"/boot/config/go",
+		"/boot/config/ssh/root/authorized_keys",
+		"/root/.ssh/authorized_keys",
+		"/usr/local/sbin/unraid-agent-ssh",
+		"/etc/sudoers.d/unraid-agent-ssh",
+		"/etc/shadow",
+		"/run/unraid-agent-ssh/leases/agent-ops.json",
+		"/",
+	} {
+		if !IsNeverWritable(p) {
+			t.Errorf("expected IsNeverWritable(%q) to be true", p)
+		}
+	}
+
+	// Dangerous write prefixes.
+	for _, pfx := range []string{"/", "/boot/", "/boot/config/", "/etc/", "/usr/local/", "/run/"} {
+		if !IsDangerousWritePrefix(pfx) {
+			t.Errorf("expected IsDangerousWritePrefix(%q) to be true", pfx)
+		}
+	}
+	if IsDangerousWritePrefix("/opt/custom/") {
+		t.Error("expected /opt/custom/ to be an allowed write prefix")
+	}
+
+	// Secret filename denylist.
+	for _, p := range []string{
+		"/boot/config/custom/app.key",
+		"/etc/ssl/server.pem",
+		"/opt/app/.env",
+		"/opt/app/prod.env.local",
+		"/opt/app/my_secret.json",
+		"/opt/app/db_password.txt",
+		"/opt/app/api_token.conf",
+		"/opt/app/rclone.conf",
+		"/boot/config/super.dat",
+		"/boot/config/ssh/id_rsa",
+		"/boot/config/ssh/authorized_keys",
+	} {
+		if !IsSecretPath(p) {
+			t.Errorf("expected IsSecretPath(%q) to be true", p)
+		}
+	}
+	if IsSecretPath("/opt/custom/sleep-guard.sh") {
+		t.Error("expected /opt/custom/sleep-guard.sh not to match secret denylist")
+	}
+
+	// Identity validation rejects unsafe write scopes.
+	base := Identity{
+		Username:   "agent-ops",
+		UID:        MinUID,
+		GID:        MinUID,
+		Enabled:    true,
+		PublicKeys: []string{makeFakeEd25519Key("ops@test")},
+		Capabilities: Capabilities{
+			Files: FilesCap{
+				Enabled:   true,
+				ReadPaths: []string{"/opt/custom/"},
+				WriteScopes: []WriteScope{
+					{
+						Name:            "scripts",
+						AllowedPaths:    []string{"/opt/custom/job.sh"},
+						AllowedPrefixes: []string{"/opt/custom/hooks/"},
+						DockerRestart:   []string{"demo-app"},
+						ValidateSyntax:  true,
+						Backup:          true,
+					},
+				},
+			},
+		},
+	}
+	if err := ValidateIdentity(&base); err != nil {
+		t.Fatalf("expected valid files capability, got: %v", err)
+	}
+	if base.Capabilities.Files.MaxWriteBytes != DefaultMaxWriteBytes {
+		t.Fatalf("expected default max_write_bytes %d, got %d", DefaultMaxWriteBytes, base.Capabilities.Files.MaxWriteBytes)
+	}
+
+	badScopes := []WriteScope{
+		{Name: "bad-go", AllowedPaths: []string{"/boot/config/go"}},
+		{Name: "bad-secret", AllowedPaths: []string{"/opt/custom/api.key"}},
+		{Name: "bad-prefix", AllowedPrefixes: []string{"/boot/config/"}},
+		{Name: "bad-traversal", AllowedPaths: []string{"/opt/custom/../etc/passwd"}},
+		{Name: "empty-scope"},
+	}
+	for _, sc := range badScopes {
+		id := base
+		id.Capabilities.Files.WriteScopes = []WriteScope{sc}
+		if err := ValidateIdentity(&id); err == nil {
+			t.Errorf("expected write scope %q to be rejected", sc.Name)
+		}
+	}
+}

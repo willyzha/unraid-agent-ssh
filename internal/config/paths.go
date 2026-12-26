@@ -48,6 +48,10 @@ func (p Paths) IdentitiesFile() string       { return filepath.Join(p.ConfigDir,
 func (p Paths) KeysDir() string              { return filepath.Join(p.ConfigDir, "keys") }
 func (p Paths) HostKeysDir() string          { return filepath.Join(p.ConfigDir, "host_keys") }
 func (p Paths) AuthorizedKeysDir() string    { return filepath.Join(p.RuntimeDir, "authorized_keys") }
+func (p Paths) LeasesDir() string            { return filepath.Join(p.RuntimeDir, "leases") }
+func (p Paths) LeaseFile(username string) string {
+	return filepath.Join(p.LeasesDir(), username+".json")
+}
 func (p Paths) PIDFile() string              { return filepath.Join(p.RuntimeDir, "daemon.pid") }
 func (p Paths) SSHDConfigFile() string       { return filepath.Join(p.EtcDir, "daemon.conf") }
 func (p Paths) LegacyPIDFile() string        { return filepath.Join(p.RuntimeDir, "sshd.pid") }
