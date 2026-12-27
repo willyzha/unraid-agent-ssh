@@ -26,7 +26,6 @@ func testIdentity() config.Identity {
 		Enabled:  true,
 		Capabilities: config.Capabilities{
 			Files: config.FilesCap{
-				Enabled: true,
 				WriteScopes: []config.WriteScope{
 					{
 						Name:            "scripts",
@@ -126,10 +125,10 @@ func TestGrantValidationRejectsBadInputs(t *testing.T) {
 	if _, err := s.Grant(id, settings, 10, nil, false, "", "cli", now); err == nil {
 		t.Error("expected error when no scopes requested and --all is false")
 	}
-	noFiles := id
-	noFiles.Capabilities.Files.Enabled = false
-	if _, err := s.Grant(noFiles, settings, 10, nil, true, "", "cli", now); err == nil {
-		t.Error("expected error when files capability is disabled")
+	noScopes := id
+	noScopes.Capabilities.Files.WriteScopes = nil
+	if _, err := s.Grant(noScopes, settings, 10, nil, true, "", "cli", now); err == nil {
+		t.Error("expected error when no write scopes are configured")
 	}
 }
 

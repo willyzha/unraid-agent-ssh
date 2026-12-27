@@ -70,7 +70,7 @@ func (s *Store) Grant(
 	if err := config.ValidateUsername(id.Username); err != nil {
 		return Lease{}, err
 	}
-	if !id.Capabilities.Files.Enabled || len(id.Capabilities.Files.WriteScopes) == 0 {
+	if len(id.Capabilities.Files.WriteScopes) == 0 {
 		return Lease{}, fmt.Errorf("identity %q has no write scopes configured", id.Username)
 	}
 

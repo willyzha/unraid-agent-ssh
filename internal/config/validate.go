@@ -405,7 +405,7 @@ func validateFilesCap(fc *FilesCap) error {
 	if fc.MaxWriteBytes < 0 || fc.MaxWriteBytes > HardMaxWriteBytes {
 		return fmt.Errorf("files.max_write_bytes %d out of allowed range (1-%d)", fc.MaxWriteBytes, HardMaxWriteBytes)
 	}
-	if fc.MaxWriteBytes == 0 && fc.Enabled {
+	if fc.MaxWriteBytes == 0 && (len(fc.ReadPaths) > 0 || len(fc.WriteScopes) > 0) {
 		fc.MaxWriteBytes = DefaultMaxWriteBytes
 	}
 

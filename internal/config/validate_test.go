@@ -196,7 +196,6 @@ func TestValidateFilesAndSecurityInvariants(t *testing.T) {
 		PublicKeys: []string{makeFakeEd25519Key("ops@test")},
 		Capabilities: Capabilities{
 			Files: FilesCap{
-				Enabled:   true,
 				ReadPaths: []string{"/opt/custom/"},
 				WriteScopes: []WriteScope{
 					{

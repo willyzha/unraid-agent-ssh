@@ -160,7 +160,6 @@ func TestAuthorizeFilesAndTimedLeases(t *testing.T) {
 		Enabled:  true,
 		Capabilities: config.Capabilities{
 			Files: config.FilesCap{
-				Enabled:   true,
 				ReadPaths: []string{"/opt/custom/", "/var/log/custom.log"},
 				WriteScopes: []config.WriteScope{
 					{

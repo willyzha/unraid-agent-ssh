@@ -219,9 +219,6 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
 
     <div style="margin-top:14px;">
       <strong>Scoped Files &amp; Timed Write Leases</strong>
-      <div class="assh-checks">
-        <label><input type="checkbox" id="cap-files-enabled"> Enable Scoped File Access</label>
-      </div>
       <p class="assh-note">
         Read paths allow <code>cat</code>/<code>head</code>/<code>tail</code> (secret filenames are always blocked). Write scopes remain inactive (<strong>READ-ONLY</strong>) until an admin grants a timed RAM lease. Gatekeeper binaries, plugin config, <code>/boot/config/go</code>, <code>authorized_keys</code>, and <code>/etc/sudoers*</code> are permanently non-writable.
       </p>
@@ -390,9 +387,9 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
       parts.push('Docker [' + acts + '] (' + cnt + ' containers)');
     }
     const fc = (id.capabilities && id.capabilities.files) || {};
-    if (fc.enabled) {
-      const rc = (fc.read_paths || []).length;
-      const sc = (fc.write_scopes || []).map(s => s.name);
+    const rc = (fc.read_paths || []).length;
+    const sc = (fc.write_scopes || []).map(s => s.name);
+    if (rc > 0 || sc.length > 0) {
       parts.push('Files (' + rc + ' read' + (sc.length ? ', scopes: ' + sc.join('/') : '') + ')');
     }
     return parts.length ? parts.join(' + ') : 'None (capabilities only)';
@@ -410,7 +407,7 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
       const statusBadge = id.enabled
         ? '<span class="assh-badge assh-badge-ok">Enabled</span>'
         : '<span class="assh-badge assh-badge-stop">Disabled</span>';
-      const hasScopes = id.capabilities && id.capabilities.files && id.capabilities.files.enabled && (id.capabilities.files.write_scopes || []).length > 0;
+      const hasScopes = id.capabilities && id.capabilities.files && (id.capabilities.files.write_scopes || []).length > 0;
       const lease = findActiveLease(id.username);
       let leaseCell = '<span class="assh-badge assh-badge-stop">READ-ONLY</span>';
       let leaseBtn = '';
@@ -686,7 +683,6 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     document.getElementById('id-preset').value = 'readonly-diagnostics';
     document.getElementById('id-enabled').checked = true;
     document.getElementById('cap-docker-containers').value = '';
-    document.getElementById('cap-files-enabled').checked = false;
     document.getElementById('cap-files-read').value = '';
     document.getElementById('cap-files-max-kb').value = 256;
     document.getElementById('assh-scopes-editor').innerHTML = '';
@@ -726,7 +722,6 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
     document.getElementById('cap-docker-containers').value = (dk.allowed_containers || []).join('\n');
 
     const fc = (id.capabilities && id.capabilities.files) || {};
-    document.getElementById('cap-files-enabled').checked = !!fc.enabled;
     document.getElementById('cap-files-read').value = (fc.read_paths || []).join('\n');
     document.getElementById('cap-files-max-kb').value = Math.max(1, Math.round((fc.max_write_bytes || 262144) / 1024));
     const scopesEl = document.getElementById('assh-scopes-editor');
@@ -777,7 +772,6 @@ $serverHost = preg_replace('/:\d+$/', '', $serverHost);
             actions: dockerActions
           },
           files: {
-            enabled: document.getElementById('cap-files-enabled').checked,
             read_paths: document.getElementById('cap-files-read').value.split(/\r?\n/).map(s => s.trim()).filter(Boolean),
             write_scopes: readScopeRows(),
             max_write_bytes: (parseInt(document.getElementById('cap-files-max-kb').value, 10) || 256) * 1024

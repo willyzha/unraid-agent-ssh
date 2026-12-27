@@ -621,17 +621,15 @@ func (r *Runner) writeCapabilities(id config.Identity, plan *policy.Plan) error 
 		}
 	}
 	fc := id.Capabilities.Files
-	if fc.Enabled {
-		if len(fc.ReadPaths) > 0 {
-			fmt.Fprintf(r.Stdout, "  - file read (cat/head/tail): %s\n", strings.Join(fc.ReadPaths, ", "))
+	if len(fc.ReadPaths) > 0 {
+		fmt.Fprintf(r.Stdout, "  - file read (cat/head/tail): %s\n", strings.Join(fc.ReadPaths, ", "))
+	}
+	if len(fc.WriteScopes) > 0 {
+		names := make([]string, 0, len(fc.WriteScopes))
+		for _, sc := range fc.WriteScopes {
+			names = append(names, sc.Name)
 		}
-		if len(fc.WriteScopes) > 0 {
-			names := make([]string, 0, len(fc.WriteScopes))
-			for _, sc := range fc.WriteScopes {
-				names = append(names, sc.Name)
-			}
-			fmt.Fprintf(r.Stdout, "  - lease-gated write scopes: %s\n", strings.Join(names, ", "))
-		}
+		fmt.Fprintf(r.Stdout, "  - lease-gated write scopes: %s\n", strings.Join(names, ", "))
 	}
 	return nil
 }

@@ -55,8 +55,9 @@ type WriteScope struct {
 }
 
 // FilesCap controls read-only allowlisted file access and lease-gated write scopes.
+// Access is inferred directly from configured paths/scopes (write scopes stay
+// inactive/READ-ONLY until an admin grants a timed RAM lease).
 type FilesCap struct {
-	Enabled       bool         `json:"enabled"`
 	ReadPaths     []string     `json:"read_paths,omitempty"`
 	WriteScopes   []WriteScope `json:"write_scopes,omitempty"`
 	MaxWriteBytes int          `json:"max_write_bytes,omitempty"`

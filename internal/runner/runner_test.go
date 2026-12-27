@@ -122,7 +122,6 @@ func TestReadFileAndWriteFileGuards(t *testing.T) {
 		Enabled:  true,
 		Capabilities: config.Capabilities{
 			Files: config.FilesCap{
-				Enabled:   true,
 				ReadPaths: []string{dir + "/"},
 				WriteScopes: []config.WriteScope{
 					{

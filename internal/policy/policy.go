@@ -541,7 +541,7 @@ func parseTail(id config.Identity, settings config.Settings, args []string) (*Pl
 	if slices.Contains(args, "/var/log/syslog") && id.Capabilities.Diagnostics.Enabled && id.Capabilities.Diagnostics.Syslog {
 		return parseTailSyslog(id, settings, args)
 	}
-	if id.Capabilities.Files.Enabled && len(id.Capabilities.Files.ReadPaths) > 0 {
+	if len(id.Capabilities.Files.ReadPaths) > 0 {
 		return parseReadFile(id, settings, "tail", args)
 	}
 	return parseTailSyslog(id, settings, args)
@@ -559,8 +559,8 @@ func splitReadRules(rules []string) (exact, prefixes []string) {
 }
 
 func parseReadFile(id config.Identity, settings config.Settings, mode string, args []string) (*Plan, error) {
-	if !id.Capabilities.Files.Enabled || len(id.Capabilities.Files.ReadPaths) == 0 {
-		return nil, fmt.Errorf("%s requires files capability with allowlisted read_paths", mode)
+	if len(id.Capabilities.Files.ReadPaths) == 0 {
+		return nil, fmt.Errorf("%s requires allowlisted files.read_paths", mode)
 	}
 	lines := min(100, settings.MaxLogLines)
 	if mode == "cat" {
@@ -626,7 +626,7 @@ func parseReadFile(id config.Identity, settings config.Settings, mode string, ar
 }
 
 func parseWriteFile(id config.Identity, activeLease *lease.Lease, args []string) (*Plan, error) {
-	if !id.Capabilities.Files.Enabled || len(id.Capabilities.Files.WriteScopes) == 0 {
+	if len(id.Capabilities.Files.WriteScopes) == 0 {
 		return nil, fmt.Errorf("write-file is not configured for %s", id.Username)
 	}
 	if activeLease == nil {
@@ -680,7 +680,7 @@ func parseWriteFile(id config.Identity, activeLease *lease.Lease, args []string)
 }
 
 func findLeaseDockerRestartScope(id config.Identity, activeLease *lease.Lease, container string) string {
-	if activeLease == nil || !id.Capabilities.Files.Enabled {
+	if activeLease == nil || len(id.Capabilities.Files.WriteScopes) == 0 {
 		return ""
 	}
 	for _, sc := range id.Capabilities.Files.WriteScopes {

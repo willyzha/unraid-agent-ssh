@@ -246,7 +246,6 @@ OPS_PUB="$(cat "$KEY_DIR/ops_key.pub")"
     "diagnostics": {"enabled": false},
     "docker": {"enabled": false, "allowed_containers": [], "actions": []},
     "files": {
-      "enabled": true,
       "read_paths": ["/opt/custom-demo/"],
       "write_scopes": [
         {
