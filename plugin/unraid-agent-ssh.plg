@@ -1,13 +1,13 @@
 <?xml version='1.0' standalone='yes'?>
 <!DOCTYPE PLUGIN [
 <!ENTITY name        "unraid-agent-ssh">
-<!ENTITY author      "sailingbikeruk">
-<!ENTITY version     "2026.12.27">
+<!ENTITY author      "willyzha">
+<!ENTITY version     "2026.12.27.1319">
 <!ENTITY launch      "Settings/UnraidAgentSSH">
-<!ENTITY gitURL      "https://raw.githubusercontent.com/&author;/&name;/main">
+<!ENTITY gitURL      "https://raw.githubusercontent.com/&author;/&name;/personal">
 <!ENTITY pluginURL   "&gitURL;/plugin/&name;.plg">
 <!ENTITY txzURL      "https://github.com/&author;/&name;/releases/download/v&version;/&name;-&version;.txz">
-<!ENTITY txzSHA256   "fab17f8826f23441d634ee90375d5633aea53a4349862faecc0495c5e5315f25">
+<!ENTITY txzSHA256   "6a428c2f974149152289832879cce495f3572fbe5e8651751561e3de931e6522">
 <!ENTITY plugin      "/boot/config/plugins/&name;">
 <!ENTITY emhttp      "/usr/local/emhttp/plugins/&name;">
 ]>
@@ -15,6 +15,9 @@
 <PLUGIN name="&name;" author="&author;" version="&version;" launch="&launch;" pluginURL="&pluginURL;" min="6.12.0" icon="key" support="https://forums.unraid.net/topic/201664-plugin-agent-ssh-persistent-multi-identity-non-root-ssh-for-ai-agents-automation/">
 
 <CHANGES>
+### 2026.12.27.1319
+- Personal fork build (`willyzha/unraid-agent-ssh` `personal`, upstream `27403e5` + `feat/timed-write-leases`).
+
 ### 2026.12.27
 - Docker Compose stacks: add `allowed_stacks` allowlisting matching Unraid Compose Manager project folders (`com.docker.compose.project.working_dir`) or `com.docker.compose.project` labels, with fail-closed runtime stack verification and audit logging for `logs`, `inspect`, and `restart`.
 - Agent Docker reporting: add `docker status [--json]` for structured health reporting across allowlisted stacks and containers (`running`, `partial`, `stopped`, `down`, `not_found`), enrich `docker ps -a` with a `STACK` column and explicit `down`/`not_found` rows, and switch to a narrow Docker format to prevent 64 KiB scanner truncation.
