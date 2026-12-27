@@ -7,8 +7,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sailingbikeruk/unraid-agent-ssh/internal/config"
+	"github.com/sailingbikeruk/unraid-agent-ssh/internal/lease"
+	"github.com/sailingbikeruk/unraid-agent-ssh/internal/policy"
 )
 
 func TestStripDockerInspectSecrets(t *testing.T) {
@@ -94,5 +97,117 @@ func TestTailFileBackwardChunks(t *testing.T) {
 	}
 	if !strings.HasPrefix(lines[0], "line-2996 ") || !strings.HasPrefix(lines[4], "line-3000 ") {
 		t.Fatalf("unexpected tailed lines: first=%q last=%q", lines[0], lines[4])
+	}
+}
+
+func TestReadFileAndWriteFileGuards(t *testing.T) {
+	dir := t.TempDir()
+	allowedFile := filepath.Join(dir, "job.sh")
+	secretFile := filepath.Join(dir, "service.key")
+	linkToSecret := filepath.Join(dir, "innocent.txt")
+	if err := os.WriteFile(allowedFile, []byte("#!/bin/bash\necho old\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secretFile, []byte("TOP-SECRET\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(secretFile, linkToSecret); err != nil {
+		t.Fatal(err)
+	}
+
+	id := config.Identity{
+		Username: "agent-ops",
+		UID:      20001,
+		GID:      20001,
+		Enabled:  true,
+		Capabilities: config.Capabilities{
+			Files: config.FilesCap{
+				ReadPaths: []string{dir + "/"},
+				WriteScopes: []config.WriteScope{
+					{
+						Name:            "scripts",
+						AllowedPaths:    []string{allowedFile},
+						AllowedPrefixes: []string{dir + "/"},
+						ValidateSyntax:  true,
+						Backup:          true,
+					},
+				},
+				MaxWriteBytes: 128,
+			},
+		},
+	}
+	settings := config.DefaultSettings()
+	now := time.Now().UTC()
+	active := &lease.Lease{
+		Username:  id.Username,
+		Scopes:    []string{"scripts"},
+		GrantedAt: now,
+		ExpiresAt: now.Add(10 * time.Minute),
+	}
+
+	// Read allowed file succeeds.
+	var out bytes.Buffer
+	r := &Runner{Settings: settings, Stdout: &out, Stderr: &bytes.Buffer{}}
+	plan, err := policy.AuthorizeWithLease(id, settings, nil, "cat "+allowedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code, err := r.Execute(id, plan); err != nil || code != 0 || !strings.Contains(out.String(), "echo old") {
+		t.Fatalf("expected cat success, got code=%d err=%v out=%q", code, err, out.String())
+	}
+
+	// Symlink escape to secret file fails on read.
+	plan, err = policy.AuthorizeWithLease(id, settings, nil, "cat "+linkToSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.Execute(id, plan); err == nil {
+		t.Fatal("expected symlink escape to secret file to fail on read")
+	}
+
+	// Write rejects invalid shell syntax without modifying target.
+	badPlan, err := policy.AuthorizeWithLease(id, settings, active, "write-file "+allowedFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rBad := &Runner{Settings: settings, Stdin: strings.NewReader("#!/bin/bash\nif then\n"), Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	if _, err := rBad.Execute(id, badPlan); err == nil {
+		t.Fatal("expected invalid bash syntax to be rejected")
+	}
+
+	// Write rejects oversized payload.
+	rBig := &Runner{Settings: settings, Stdin: strings.NewReader(strings.Repeat("a", 200)), Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	if _, err := rBig.Execute(id, badPlan); err == nil {
+		t.Fatal("expected oversized payload to be rejected")
+	}
+
+	// Write rejects empty stdin.
+	rEmpty := &Runner{Settings: settings, Stdin: strings.NewReader(""), Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	if _, err := rEmpty.Execute(id, badPlan); err == nil {
+		t.Fatal("expected empty stdin to be rejected")
+	}
+
+	// Write valid shell script creates backup and replaces atomically.
+	var writeOut bytes.Buffer
+	rOk := &Runner{Settings: settings, Stdin: strings.NewReader("#!/bin/bash\necho new\n"), Stdout: &writeOut, Stderr: &bytes.Buffer{}}
+	if code, err := rOk.Execute(id, badPlan); err != nil || code != 0 {
+		t.Fatalf("expected valid write-file to succeed, got code=%d err=%v", code, err)
+	}
+	if !strings.Contains(writeOut.String(), "BACKUP: ") || !strings.Contains(writeOut.String(), "WROTE: ") {
+		t.Fatalf("expected BACKUP and WROTE output, got %q", writeOut.String())
+	}
+	got, _ := os.ReadFile(allowedFile)
+	if !strings.Contains(string(got), "echo new") {
+		t.Fatalf("expected updated file contents, got %q", string(got))
+	}
+
+	// Overwriting a symlink must be refused.
+	symPlan, err := policy.AuthorizeWithLease(id, settings, active, "write-file "+linkToSecret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rSym := &Runner{Settings: settings, Stdin: strings.NewReader("overwrite"), Stdout: &bytes.Buffer{}, Stderr: &bytes.Buffer{}}
+	if _, err := rSym.Execute(id, symPlan); err == nil {
+		t.Fatal("expected symlink overwrite to be refused")
 	}
 }

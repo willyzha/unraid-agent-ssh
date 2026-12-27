@@ -2,22 +2,26 @@ package config
 
 // Settings controls the isolated secondary sshd instance and global policy limits.
 type Settings struct {
-	Enabled           bool   `json:"enabled"`
-	Port              int    `json:"port"`
-	ListenAddress     string `json:"listen_address"`
-	SyslogAudit       bool   `json:"syslog_audit"`
-	MaxLogLines       int    `json:"max_log_lines"`
-	CommandTimeoutSec int    `json:"command_timeout_sec"`
+	Enabled             bool   `json:"enabled"`
+	Port                int    `json:"port"`
+	ListenAddress       string `json:"listen_address"`
+	SyslogAudit         bool   `json:"syslog_audit"`
+	MaxLogLines         int    `json:"max_log_lines"`
+	CommandTimeoutSec   int    `json:"command_timeout_sec"`
+	DefaultLeaseMinutes int    `json:"default_lease_minutes,omitempty"`
+	MaxLeaseMinutes     int    `json:"max_lease_minutes,omitempty"`
 }
 
 func DefaultSettings() Settings {
 	return Settings{
-		Enabled:           true,
-		Port:              2222,
-		ListenAddress:     "0.0.0.0",
-		SyslogAudit:       false,
-		MaxLogLines:       500,
-		CommandTimeoutSec: 30,
+		Enabled:             true,
+		Port:                2222,
+		ListenAddress:       "0.0.0.0",
+		SyslogAudit:         false,
+		MaxLogLines:         500,
+		CommandTimeoutSec:   30,
+		DefaultLeaseMinutes: 30,
+		MaxLeaseMinutes:     240,
 	}
 }
 
@@ -39,10 +43,32 @@ type DockerCap struct {
 	Actions           []string `json:"actions"`
 }
 
+// WriteScope defines a named, lease-gated permission bundle that remains inactive
+// until an admin grants a temporary RAM-only write lease for the identity.
+type WriteScope struct {
+	Name            string   `json:"name"`
+	Description     string   `json:"description,omitempty"`
+	AllowedPaths    []string `json:"allowed_paths,omitempty"`
+	AllowedPrefixes []string `json:"allowed_prefixes,omitempty"`
+	DockerRestart   []string `json:"docker_restart,omitempty"`
+	ValidateSyntax  bool     `json:"validate_syntax,omitempty"`
+	Backup          bool     `json:"backup,omitempty"`
+}
+
+// FilesCap controls read-only allowlisted file access and lease-gated write scopes.
+// Access is inferred directly from configured paths/scopes (write scopes stay
+// inactive/READ-ONLY until an admin grants a timed RAM lease).
+type FilesCap struct {
+	ReadPaths     []string     `json:"read_paths,omitempty"`
+	WriteScopes   []WriteScope `json:"write_scopes,omitempty"`
+	MaxWriteBytes int          `json:"max_write_bytes,omitempty"`
+}
+
 // Capabilities defines composable per-identity permissions.
 type Capabilities struct {
 	Diagnostics DiagnosticsCap `json:"diagnostics"`
 	Docker      DockerCap      `json:"docker"`
+	Files       FilesCap       `json:"files,omitempty"`
 }
 
 // Identity represents a persistent non-root SSH identity managed by the plugin.

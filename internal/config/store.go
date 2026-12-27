@@ -32,6 +32,12 @@ func (s *Store) LoadSettings() (Settings, error) {
 	if err := json.Unmarshal(data, &cfg); err != nil {
 		return Settings{}, fmt.Errorf("parse settings: %w", err)
 	}
+	if cfg.DefaultLeaseMinutes == 0 {
+		cfg.DefaultLeaseMinutes = DefaultSettings().DefaultLeaseMinutes
+	}
+	if cfg.MaxLeaseMinutes == 0 {
+		cfg.MaxLeaseMinutes = DefaultSettings().MaxLeaseMinutes
+	}
 	if err := ValidateSettings(cfg); err != nil {
 		return Settings{}, fmt.Errorf("invalid settings: %w", err)
 	}

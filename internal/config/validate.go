@@ -6,15 +6,23 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
+)
+
+const (
+	DefaultMaxWriteBytes = 262144  // 256 KiB
+	HardMaxWriteBytes    = 1048576 // 1 MiB
+	HardMaxLeaseMinutes  = 1440    // 24 hours
 )
 
 var (
 	UsernameRegex      = regexp.MustCompile(`^agent-[a-z0-9_-]{1,20}$`)
 	ContainerNameRegex = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
 	StackNameRegex     = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$`)
+	ScopeNameRegex     = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,31}$`)
 	AllowedDockerActs  = []string{"ps", "logs", "inspect", "restart"}
 	AllowedKeyTypes    = map[string]bool{
 		"ssh-ed25519":                        true,
@@ -24,6 +32,62 @@ var (
 		"ssh-rsa":                            true,
 		"sk-ssh-ed25519@openssh.com":         true,
 		"sk-ecdsa-sha2-nistp256@openssh.com": true,
+	}
+
+	neverWritablePaths = []string{
+		"/boot/config/plugins/" + PluginName,
+		"/usr/local/sbin/" + PluginName,
+		"/usr/local/libexec/" + PluginName,
+		"/usr/local/emhttp/plugins/" + PluginName,
+		"/boot/config/go",
+		"/boot/config/ssh",
+		"/root/.ssh",
+		"/etc/sudoers",
+		"/etc/sudoers.d",
+		"/etc/passwd",
+		"/etc/shadow",
+		"/etc/group",
+		"/etc/ssh",
+		"/run/" + PluginName,
+	}
+
+	dangerousWritePrefixAncestors = []string{
+		"/",
+		"/etc",
+		"/boot",
+		"/boot/config",
+		"/boot/config/plugins",
+		"/usr",
+		"/usr/local",
+		"/usr/local/sbin",
+		"/usr/local/libexec",
+		"/usr/local/emhttp",
+		"/usr/local/emhttp/plugins",
+		"/run",
+		"/root",
+	}
+
+	secretNamePatterns = []string{
+		"*.key",
+		"*.keyfile",
+		"*.pem",
+		"*.p12",
+		"*.pfx",
+		"*.jks",
+		"*.env",
+		".env",
+		"*.env.*",
+		"*secret*",
+		"*password*",
+		"*token*",
+		"*credential*",
+		"id_rsa*",
+		"id_ecdsa*",
+		"id_ed25519*",
+		"authorized_keys",
+		"shadow",
+		"rclone.conf",
+		"super.dat",
 	}
 )
 
@@ -45,7 +109,115 @@ func ValidateSettings(s Settings) error {
 	if s.CommandTimeoutSec < 5 || s.CommandTimeoutSec > 300 {
 		return fmt.Errorf("command_timeout_sec %d out of allowed range (5-300)", s.CommandTimeoutSec)
 	}
+	if s.MaxLeaseMinutes < 0 || s.MaxLeaseMinutes > HardMaxLeaseMinutes {
+		return fmt.Errorf("max_lease_minutes %d out of allowed range (1-%d)", s.MaxLeaseMinutes, HardMaxLeaseMinutes)
+	}
+	if s.DefaultLeaseMinutes < 0 || s.DefaultLeaseMinutes > HardMaxLeaseMinutes {
+		return fmt.Errorf("default_lease_minutes %d out of allowed range (1-%d)", s.DefaultLeaseMinutes, HardMaxLeaseMinutes)
+	}
+	if s.MaxLeaseMinutes > 0 && s.DefaultLeaseMinutes > s.MaxLeaseMinutes {
+		return fmt.Errorf("default_lease_minutes (%d) cannot exceed max_lease_minutes (%d)", s.DefaultLeaseMinutes, s.MaxLeaseMinutes)
+	}
 	return nil
+}
+
+// ValidateScopeName checks that a write scope identifier is safe and normalized.
+func ValidateScopeName(name string) error {
+	if !ScopeNameRegex.MatchString(name) {
+		return fmt.Errorf("invalid scope name %q: must match %s", name, ScopeNameRegex.String())
+	}
+	return nil
+}
+
+// IsNeverWritable reports whether path targets a permanently protected system,
+// credential, or plugin control-plane location that no lease may ever modify.
+func IsNeverWritable(rawPath string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(rawPath))
+	if cleaned == "/" || cleaned == "." {
+		return true
+	}
+	for _, blocked := range neverWritablePaths {
+		if cleaned == blocked || strings.HasPrefix(cleaned, blocked+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsDangerousWritePrefix reports whether a directory prefix is equal to or an
+// ancestor of a permanently protected system or plugin directory.
+func IsDangerousWritePrefix(prefix string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(prefix))
+	if IsNeverWritable(cleaned) {
+		return true
+	}
+	for _, anc := range dangerousWritePrefixAncestors {
+		if cleaned == anc {
+			return true
+		}
+	}
+	for _, blocked := range neverWritablePaths {
+		if strings.HasPrefix(blocked, cleaned+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsSecretPath reports whether any basename or path segment matches the
+// hardcoded secret filename denylist (case-insensitive).
+func IsSecretPath(rawPath string) bool {
+	cleaned := strings.ToLower(filepath.Clean(strings.TrimSpace(rawPath)))
+	base := filepath.Base(cleaned)
+	for _, pat := range secretNamePatterns {
+		if matched, _ := filepath.Match(pat, base); matched {
+			return true
+		}
+	}
+	return false
+}
+
+// PathAllowedByRule reports whether target matches an exact file path rule or a
+// directory prefix rule ending in "/".
+func PathAllowedByRule(target string, exactPaths, prefixes []string) bool {
+	cleaned := filepath.Clean(target)
+	for _, p := range exactPaths {
+		if cleaned == filepath.Clean(p) {
+			return true
+		}
+	}
+	for _, pfx := range prefixes {
+		base := filepath.Clean(pfx)
+		if base == "/" {
+			continue
+		}
+		if strings.HasPrefix(cleaned, base+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func validateCleanAbsPath(raw string, allowTrailingSlash bool) (string, error) {
+	if raw == "" {
+		return "", errors.New("path cannot be empty")
+	}
+	for _, r := range raw {
+		if r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("path %q contains control characters", raw)
+		}
+	}
+	if !strings.HasPrefix(raw, "/") {
+		return "", fmt.Errorf("path %q must be absolute", raw)
+	}
+	if strings.Contains(raw, "..") {
+		return "", fmt.Errorf("path %q must not contain '..'", raw)
+	}
+	cleaned := filepath.Clean(raw)
+	if allowTrailingSlash && strings.HasSuffix(raw, "/") && cleaned != "/" {
+		return cleaned + "/", nil
+	}
+	return cleaned, nil
 }
 
 func ValidateUsername(username string) error {
@@ -246,6 +418,134 @@ func ValidateIdentity(id *Identity) error {
 	if id.Capabilities.Docker.Enabled && len(id.Capabilities.Docker.Actions) == 0 {
 		return errors.New("docker capability is enabled but no docker actions are selected")
 	}
+
+	if err := validateFilesCap(&id.Capabilities.Files); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+func validateFilesCap(fc *FilesCap) error {
+	if fc.MaxWriteBytes < 0 || fc.MaxWriteBytes > HardMaxWriteBytes {
+		return fmt.Errorf("files.max_write_bytes %d out of allowed range (1-%d)", fc.MaxWriteBytes, HardMaxWriteBytes)
+	}
+	if fc.MaxWriteBytes == 0 && (len(fc.ReadPaths) > 0 || len(fc.WriteScopes) > 0) {
+		fc.MaxWriteBytes = DefaultMaxWriteBytes
+	}
+
+	cleanRead := make([]string, 0, len(fc.ReadPaths))
+	seenRead := make(map[string]bool)
+	for _, raw := range fc.ReadPaths {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		norm, err := validateCleanAbsPath(raw, true)
+		if err != nil {
+			return fmt.Errorf("files.read_paths: %w", err)
+		}
+		if !seenRead[norm] {
+			seenRead[norm] = true
+			cleanRead = append(cleanRead, norm)
+		}
+	}
+	fc.ReadPaths = cleanRead
+
+	seenScope := make(map[string]bool, len(fc.WriteScopes))
+	cleanScopes := make([]WriteScope, 0, len(fc.WriteScopes))
+	for i := range fc.WriteScopes {
+		sc := fc.WriteScopes[i]
+		sc.Name = strings.TrimSpace(sc.Name)
+		if err := ValidateScopeName(sc.Name); err != nil {
+			return fmt.Errorf("files.write_scopes[%d]: %w", i, err)
+		}
+		if seenScope[sc.Name] {
+			return fmt.Errorf("duplicate write scope %q", sc.Name)
+		}
+		seenScope[sc.Name] = true
+
+		sc.Description = strings.TrimSpace(sc.Description)
+		if len(sc.Description) > 200 {
+			return fmt.Errorf("write scope %q: description exceeds 200 characters", sc.Name)
+		}
+		for _, r := range sc.Description {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("write scope %q: description contains control characters", sc.Name)
+			}
+		}
+
+		cleanPaths := make([]string, 0, len(sc.AllowedPaths))
+		seenPaths := make(map[string]bool)
+		for _, raw := range sc.AllowedPaths {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			norm, err := validateCleanAbsPath(raw, false)
+			if err != nil {
+				return fmt.Errorf("write scope %q allowed_paths: %w", sc.Name, err)
+			}
+			if IsNeverWritable(norm) {
+				return fmt.Errorf("write scope %q: path %q is permanently non-writable", sc.Name, norm)
+			}
+			if IsSecretPath(norm) {
+				return fmt.Errorf("write scope %q: path %q matches secret denylist", sc.Name, norm)
+			}
+			if !seenPaths[norm] {
+				seenPaths[norm] = true
+				cleanPaths = append(cleanPaths, norm)
+			}
+		}
+		sc.AllowedPaths = cleanPaths
+
+		cleanPrefixes := make([]string, 0, len(sc.AllowedPrefixes))
+		seenPrefixes := make(map[string]bool)
+		for _, raw := range sc.AllowedPrefixes {
+			raw = strings.TrimSpace(raw)
+			if raw == "" {
+				continue
+			}
+			if !strings.HasSuffix(raw, "/") {
+				raw += "/"
+			}
+			norm, err := validateCleanAbsPath(raw, true)
+			if err != nil {
+				return fmt.Errorf("write scope %q allowed_prefixes: %w", sc.Name, err)
+			}
+			if IsDangerousWritePrefix(norm) {
+				return fmt.Errorf("write scope %q: prefix %q overlaps protected system or plugin paths", sc.Name, norm)
+			}
+			if !seenPrefixes[norm] {
+				seenPrefixes[norm] = true
+				cleanPrefixes = append(cleanPrefixes, norm)
+			}
+		}
+		sc.AllowedPrefixes = cleanPrefixes
+
+		cleanContainers := make([]string, 0, len(sc.DockerRestart))
+		seenContainers := make(map[string]bool)
+		for _, raw := range sc.DockerRestart {
+			c := strings.TrimSpace(raw)
+			if c == "" {
+				continue
+			}
+			if err := ValidateContainerName(c); err != nil {
+				return fmt.Errorf("write scope %q docker_restart: %w", sc.Name, err)
+			}
+			if !seenContainers[c] {
+				seenContainers[c] = true
+				cleanContainers = append(cleanContainers, c)
+			}
+		}
+		sc.DockerRestart = cleanContainers
+
+		if len(sc.AllowedPaths) == 0 && len(sc.AllowedPrefixes) == 0 && len(sc.DockerRestart) == 0 {
+			return fmt.Errorf("write scope %q must define at least one allowed path, prefix, or docker_restart container", sc.Name)
+		}
+		cleanScopes = append(cleanScopes, sc)
+	}
+	fc.WriteScopes = cleanScopes
 
 	return nil
 }

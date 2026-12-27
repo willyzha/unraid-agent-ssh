@@ -3,20 +3,25 @@ package policy
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/sailingbikeruk/unraid-agent-ssh/internal/config"
+	"github.com/sailingbikeruk/unraid-agent-ssh/internal/lease"
 )
 
 type PlanKind string
 
 const (
 	KindCapabilities  PlanKind = "capabilities"
+	KindLeaseStatus   PlanKind = "lease_status"
 	KindArrayStatus   PlanKind = "array_status"
 	KindSyslog        PlanKind = "syslog"
+	KindReadFile      PlanKind = "read_file"
+	KindWriteFile     PlanKind = "write_file"
 	KindExec          PlanKind = "exec"
 	KindDockerPS      PlanKind = "docker_ps"
 	KindDockerStatus  PlanKind = "docker_status"
@@ -37,6 +42,12 @@ type Plan struct {
 	DockerAll         bool
 	Container         string
 	RequireStackCheck bool
+	FilePath          string
+	FileMode          string // "cat", "head", "tail"
+	WriteScope        *config.WriteScope
+	MaxWriteBytes     int
+	ActiveLease       *lease.Lease
+	LeaseScopeName    string
 }
 
 var (
@@ -47,8 +58,15 @@ var (
 	dockerSinceRe = regexp.MustCompile(`^[0-9a-zA-Z:T.+-]{1,40}$`)
 )
 
-// Authorize parses rawCmd and checks it strictly against id's enabled capabilities.
+// Authorize parses rawCmd and checks it strictly against id's enabled capabilities
+// with no active write lease (READ-ONLY).
 func Authorize(id config.Identity, settings config.Settings, rawCmd string) (*Plan, error) {
+	return AuthorizeWithLease(id, settings, nil, rawCmd)
+}
+
+// AuthorizeWithLease parses rawCmd and checks it strictly against id's enabled
+// capabilities plus an optional active RAM-only write lease.
+func AuthorizeWithLease(id config.Identity, settings config.Settings, activeLease *lease.Lease, rawCmd string) (*Plan, error) {
 	if !id.Enabled {
 		return nil, errors.New("identity is disabled")
 	}
@@ -58,8 +76,9 @@ func Authorize(id config.Identity, settings config.Settings, rawCmd string) (*Pl
 	}
 	if len(tokens) == 0 {
 		return &Plan{
-			Kind:   KindCapabilities,
-			Action: "builtin:capabilities",
+			Kind:        KindCapabilities,
+			Action:      "builtin:capabilities",
+			ActiveLease: activeLease,
 		}, nil
 	}
 
@@ -68,7 +87,14 @@ func Authorize(id config.Identity, settings config.Settings, rawCmd string) (*Pl
 
 	switch cmd {
 	case "help", "capabilities":
-		return parseCapabilities(args)
+		plan, err := parseCapabilities(args)
+		if err != nil {
+			return nil, err
+		}
+		plan.ActiveLease = activeLease
+		return plan, nil
+	case "lease-status":
+		return parseLeaseStatus(activeLease, args)
 	case "array-status", "unraid-status":
 		return parseArrayStatus(id, args)
 	case "uptime":
@@ -89,13 +115,37 @@ func Authorize(id config.Identity, settings config.Settings, rawCmd string) (*Pl
 		return parseSmartctl(id, args)
 	case "syslog":
 		return parseSyslog(id, settings, args)
+	case "cat":
+		return parseReadFile(id, settings, "cat", args)
+	case "head":
+		return parseReadFile(id, settings, "head", args)
 	case "tail":
-		return parseTailSyslog(id, settings, args)
+		return parseTail(id, settings, args)
+	case "write-file":
+		return parseWriteFile(id, activeLease, args)
 	case "docker":
-		return parseDocker(id, settings, args)
+		return parseDocker(id, settings, activeLease, args)
 	default:
 		return nil, fmt.Errorf("command %q is not allowed", cmd)
 	}
+}
+
+func parseLeaseStatus(activeLease *lease.Lease, args []string) (*Plan, error) {
+	jsonOut := false
+	for _, a := range args {
+		switch a {
+		case "--json":
+			jsonOut = true
+		default:
+			return nil, fmt.Errorf("unsupported flag %q for lease-status", a)
+		}
+	}
+	return &Plan{
+		Kind:        KindLeaseStatus,
+		Action:      "builtin:lease-status",
+		JSONOutput:  jsonOut,
+		ActiveLease: activeLease,
+	}, nil
 }
 
 func parseCapabilities(args []string) (*Plan, error) {
@@ -488,10 +538,162 @@ func parseTailSyslog(id config.Identity, settings config.Settings, args []string
 	}, nil
 }
 
-func parseDocker(id config.Identity, settings config.Settings, args []string) (*Plan, error) {
-	if !id.Capabilities.Docker.Enabled {
-		return nil, fmt.Errorf("docker capability is not granted to %s", id.Username)
+func parseTail(id config.Identity, settings config.Settings, args []string) (*Plan, error) {
+	// Keep existing syslog tail path working whenever diagnostics.syslog is granted.
+	if slices.Contains(args, "/var/log/syslog") && id.Capabilities.Diagnostics.Enabled && id.Capabilities.Diagnostics.Syslog {
+		return parseTailSyslog(id, settings, args)
 	}
+	if len(id.Capabilities.Files.ReadPaths) > 0 {
+		return parseReadFile(id, settings, "tail", args)
+	}
+	return parseTailSyslog(id, settings, args)
+}
+
+func splitReadRules(rules []string) (exact, prefixes []string) {
+	for _, r := range rules {
+		if strings.HasSuffix(r, "/") {
+			prefixes = append(prefixes, r)
+		} else {
+			exact = append(exact, r)
+		}
+	}
+	return exact, prefixes
+}
+
+func parseReadFile(id config.Identity, settings config.Settings, mode string, args []string) (*Plan, error) {
+	if len(id.Capabilities.Files.ReadPaths) == 0 {
+		return nil, fmt.Errorf("%s requires allowlisted files.read_paths", mode)
+	}
+	lines := min(100, settings.MaxLogLines)
+	if mode == "cat" {
+		lines = 0
+	}
+	var target string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		switch {
+		case mode != "cat" && (a == "-n" || a == "--lines"):
+			if i+1 >= len(args) {
+				return nil, fmt.Errorf("%s requires a line count", a)
+			}
+			i++
+			n, err := parsePositiveInt(args[i], settings.MaxLogLines)
+			if err != nil {
+				return nil, err
+			}
+			lines = n
+		case mode != "cat" && strings.HasPrefix(a, "-n") && len(a) > 2:
+			n, err := parsePositiveInt(strings.TrimPrefix(a, "-n"), settings.MaxLogLines)
+			if err != nil {
+				return nil, err
+			}
+			lines = n
+		case mode != "cat" && strings.HasPrefix(a, "--lines="):
+			n, err := parsePositiveInt(strings.TrimPrefix(a, "--lines="), settings.MaxLogLines)
+			if err != nil {
+				return nil, err
+			}
+			lines = n
+		case strings.HasPrefix(a, "-"):
+			return nil, fmt.Errorf("unsupported flag %q for %s", a, mode)
+		default:
+			if target != "" {
+				return nil, fmt.Errorf("%s accepts exactly one file path", mode)
+			}
+			target = a
+		}
+	}
+	if target == "" {
+		return nil, fmt.Errorf("%s requires a file path", mode)
+	}
+	if !strings.HasPrefix(target, "/") || strings.Contains(target, "..") {
+		return nil, fmt.Errorf("path %q must be an absolute path without '..'", target)
+	}
+	cleaned := filepath.Clean(target)
+	if config.IsSecretPath(cleaned) {
+		return nil, fmt.Errorf("path %q matches secret denylist", cleaned)
+	}
+	exact, prefixes := splitReadRules(id.Capabilities.Files.ReadPaths)
+	if !config.PathAllowedByRule(cleaned, exact, prefixes) {
+		return nil, fmt.Errorf("path %q is outside %s's read_paths allowlist", cleaned, id.Username)
+	}
+	return &Plan{
+		Kind:      KindReadFile,
+		Action:    "files:" + mode + ":" + cleaned,
+		NeedsRoot: true,
+		FilePath:  cleaned,
+		FileMode:  mode,
+		Lines:     lines,
+	}, nil
+}
+
+func parseWriteFile(id config.Identity, activeLease *lease.Lease, args []string) (*Plan, error) {
+	if len(id.Capabilities.Files.WriteScopes) == 0 {
+		return nil, fmt.Errorf("write-file is not configured for %s", id.Username)
+	}
+	if activeLease == nil {
+		return nil, errors.New("write-file requires an active timed lease (currently READ-ONLY); ask an admin to grant a lease in WebGUI or CLI")
+	}
+	if len(args) != 1 || strings.HasPrefix(args[0], "-") {
+		return nil, errors.New("usage: write-file <exact-absolute-path>")
+	}
+	rawTarget := args[0]
+	if !strings.HasPrefix(rawTarget, "/") || strings.Contains(rawTarget, "..") {
+		return nil, fmt.Errorf("target %q must be an absolute path without '..'", rawTarget)
+	}
+	cleaned := filepath.Clean(rawTarget)
+	if config.IsNeverWritable(cleaned) {
+		return nil, fmt.Errorf("target %q is permanently non-writable", cleaned)
+	}
+	if config.IsSecretPath(cleaned) {
+		return nil, fmt.Errorf("target %q matches secret denylist", cleaned)
+	}
+
+	var matched *config.WriteScope
+	for i := range id.Capabilities.Files.WriteScopes {
+		sc := &id.Capabilities.Files.WriteScopes[i]
+		if !activeLease.AllowsScope(sc.Name) {
+			continue
+		}
+		if config.PathAllowedByRule(cleaned, sc.AllowedPaths, sc.AllowedPrefixes) {
+			matched = sc
+			break
+		}
+	}
+	if matched == nil {
+		return nil, fmt.Errorf("target %q is not allowed under active lease scopes (%s)", cleaned, strings.Join(activeLease.Scopes, ", "))
+	}
+
+	maxBytes := id.Capabilities.Files.MaxWriteBytes
+	if maxBytes <= 0 {
+		maxBytes = config.DefaultMaxWriteBytes
+	}
+	scopeCopy := *matched
+	return &Plan{
+		Kind:           KindWriteFile,
+		Action:         "files:write-file:" + cleaned,
+		NeedsRoot:      true,
+		FilePath:       cleaned,
+		WriteScope:     &scopeCopy,
+		MaxWriteBytes:  maxBytes,
+		ActiveLease:    activeLease,
+		LeaseScopeName: scopeCopy.Name,
+	}, nil
+}
+
+func findLeaseDockerRestartScope(id config.Identity, activeLease *lease.Lease, container string) string {
+	if activeLease == nil || len(id.Capabilities.Files.WriteScopes) == 0 {
+		return ""
+	}
+	for _, sc := range id.Capabilities.Files.WriteScopes {
+		if activeLease.AllowsScope(sc.Name) && slices.Contains(sc.DockerRestart, container) {
+			return sc.Name
+		}
+	}
+	return ""
+}
+
+func parseDocker(id config.Identity, settings config.Settings, activeLease *lease.Lease, args []string) (*Plan, error) {
 	if len(args) == 0 {
 		return nil, errors.New("docker requires a subcommand (ps, status, logs, inspect, restart)")
 	}
@@ -500,7 +702,12 @@ func parseDocker(id config.Identity, settings config.Settings, args []string) (*
 	if sub == "status" {
 		requiredAction = "ps"
 	}
-	if !slices.Contains(id.Capabilities.Docker.Actions, requiredAction) {
+	// Lease-gated docker restart is allowed even if permanent docker capability is off.
+	hasPermanentDocker := id.Capabilities.Docker.Enabled && slices.Contains(id.Capabilities.Docker.Actions, requiredAction)
+	if !hasPermanentDocker && sub != "restart" {
+		if !id.Capabilities.Docker.Enabled {
+			return nil, fmt.Errorf("docker capability is not granted to %s", id.Username)
+		}
 		return nil, fmt.Errorf("docker action %q is not granted to %s", sub, id.Username)
 	}
 	rest := args[1:]
@@ -669,9 +876,26 @@ func parseDocker(id config.Identity, settings config.Settings, args []string) (*
 				container = a
 			}
 		}
-		requireStack, err := checkContainerAccess(id, container)
-		if err != nil {
+		if err := config.ValidateContainerName(container); err != nil {
 			return nil, err
+		}
+		action := "docker:restart:" + container
+		leaseScope := ""
+		requireStack := false
+		var permErr error
+		if hasPermanentDocker {
+			requireStack, permErr = checkContainerAccess(id, container)
+		}
+		if !hasPermanentDocker || permErr != nil {
+			leaseScope = findLeaseDockerRestartScope(id, activeLease, container)
+			if leaseScope == "" {
+				if permErr != nil {
+					return nil, permErr
+				}
+				return nil, fmt.Errorf("docker restart %q requires either docker.restart permission or an active write lease scope allowing it", container)
+			}
+			requireStack = false
+			action = "lease:docker-restart:" + container
 		}
 		dockerArgs := []string{"restart"}
 		if timeoutSec > 0 {
@@ -680,12 +904,14 @@ func parseDocker(id config.Identity, settings config.Settings, args []string) (*
 		dockerArgs = append(dockerArgs, "--", container)
 		return &Plan{
 			Kind:              KindDockerRestart,
-			Action:            "docker:restart:" + container,
+			Action:            action,
 			Binary:            "docker",
 			Args:              dockerArgs,
 			NeedsRoot:         true,
 			Container:         container,
 			RequireStackCheck: requireStack,
+			ActiveLease:       activeLease,
+			LeaseScopeName:    leaseScope,
 		}, nil
 
 	default:
